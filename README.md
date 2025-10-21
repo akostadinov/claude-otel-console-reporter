@@ -94,7 +94,7 @@ Model: claude-sonnet
 ## Limitations
 The catch is that this doesn't correctly represent Caude's context, I believe because OTEL metrics are incomplete. See https://github.com/anthropics/claude-code/issues/1186 for more details and you can state your support for the issue.
 
-Also it currently does not support multiple Claude sessions.
+You can use the presently undocumented `/context` claude command.
 
 ## Troubleshooting
 
