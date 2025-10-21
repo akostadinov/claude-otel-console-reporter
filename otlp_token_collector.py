@@ -19,10 +19,10 @@ Usage:
 import sys
 import time
 import signal
-from datetime import datetime
+from datetime import datetime, timedelta
 from concurrent import futures
 from collections import defaultdict
-from typing import Dict, Any
+from typing import Dict, Any, List
 
 import grpc
 from opentelemetry.proto.collector.metrics.v1 import metrics_service_pb2
@@ -31,18 +31,61 @@ from opentelemetry.proto.common.v1 import common_pb2
 from opentelemetry.proto.metrics.v1 import metrics_pb2
 
 
-class TokenMetricsServicer(metrics_service_pb2_grpc.MetricsServiceServicer):
-    """OTLP gRPC service that receives and displays token metrics"""
+class Session:
+    """Represents a Claude Code conversation session"""
 
-    def __init__(self):
-        self.total_metrics_received = 0
-        self.session_start = datetime.now()
-        self.current_tokens = defaultdict(lambda: {
+    def __init__(self, session_id: int):
+        self.id = session_id
+        self.start_time = datetime.now()
+        self.last_update = datetime.now()
+        self.tokens = defaultdict(lambda: {
             'input': 0,
             'output': 0,
             'cache_read': 0,
             'cache_write': 0
         })
+
+    def update(self, model: str, token_type: str, value: int):
+        """Update token counts for this session"""
+        self.last_update = datetime.now()
+        self.tokens[model][token_type] = value
+
+    def get_total(self) -> int:
+        """Get total tokens across all models"""
+        total = 0
+        for model_data in self.tokens.values():
+            total += sum(model_data.values())
+        return total
+
+    def is_stale(self, max_age_minutes: int = 60) -> bool:
+        """Check if session hasn't received data in max_age_minutes"""
+        age = datetime.now() - self.last_update
+        return age > timedelta(minutes=max_age_minutes)
+
+    def get_duration(self) -> str:
+        """Get human-readable session duration"""
+        duration = self.last_update - self.start_time
+        total_seconds = int(duration.total_seconds())
+        hours = total_seconds // 3600
+        minutes = (total_seconds % 3600) // 60
+        seconds = total_seconds % 60
+
+        if hours > 0:
+            return f"{hours}h {minutes}m {seconds}s"
+        elif minutes > 0:
+            return f"{minutes}m {seconds}s"
+        else:
+            return f"{seconds}s"
+
+
+class TokenMetricsServicer(metrics_service_pb2_grpc.MetricsServiceServicer):
+    """OTLP gRPC service that receives and displays token metrics"""
+
+    def __init__(self):
+        self.total_metrics_received = 0
+        self.collector_start = datetime.now()
+        self.sessions: List[Session] = []
+        self.current_session: Session = None
 
     def Export(self, request, context):
         """Handle incoming OTLP metrics export request"""
@@ -99,6 +142,22 @@ class TokenMetricsServicer(metrics_service_pb2_grpc.MetricsServiceServicer):
             for data_point in metric.sum.data_points:
                 self._process_data_point(metric_name, data_point, resource_attrs, timestamp)
 
+    def _get_or_create_session(self, session_id: str) -> Session:
+        """Get existing session by ID or create a new one"""
+        # Look for existing session
+        for session in self.sessions:
+            if session.id == session_id:
+                return session
+
+        # Create new session
+        new_session = Session(session_id)
+        self.sessions.append(new_session)
+        return new_session
+
+    def _cleanup_stale_sessions(self):
+        """Remove sessions that haven't received data in over an hour"""
+        self.sessions = [s for s in self.sessions if not s.is_stale()]
+
     def _process_data_point(self, metric_name, data_point, resource_attrs, timestamp):
         """Process a single data point and output to stdout"""
         # Get the value
@@ -112,19 +171,34 @@ class TokenMetricsServicer(metrics_service_pb2_grpc.MetricsServiceServicer):
         # Parse attributes from the data point
         attrs = self._parse_attributes(data_point.attributes)
 
+        # Extract session ID from attributes (try various possible field names)
+        session_id = (attrs.get('session.id') or
+                     resource_attrs.get('session.id') or
+                     'unknown')
+
         # Extract model name and token type
         model = attrs.get('model', resource_attrs.get('model', 'unknown'))
         token_type = attrs.get('type', 'unknown')
 
-        # Update current state
+        # Normalize token type
         if 'input' in token_type.lower() or 'input' in metric_name.lower():
-            self.current_tokens[model]['input'] = value
+            token_type = 'input'
         elif 'output' in token_type.lower() or 'output' in metric_name.lower():
-            self.current_tokens[model]['output'] = value
+            token_type = 'output'
         elif 'cache_read' in token_type.lower() or 'cache.read' in metric_name.lower():
-            self.current_tokens[model]['cache_read'] = value
+            token_type = 'cache_read'
         elif 'cache_write' in token_type.lower() or 'cache.write' in metric_name.lower() or 'cache_creation' in metric_name.lower():
-            self.current_tokens[model]['cache_write'] = value
+            token_type = 'cache_write'
+        else:
+            return
+
+        # Get or create session and update it
+        session = self._get_or_create_session(session_id)
+        session.update(model, token_type, value)
+        self.current_session = session
+
+        # Cleanup old sessions
+        self._cleanup_stale_sessions()
 
         # Output immediately to stdout
         self._print_current_status(timestamp)
